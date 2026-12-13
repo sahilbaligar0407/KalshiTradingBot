@@ -10,6 +10,11 @@ discovery:
   schedule_seconds: 86400
   top_n_per_board: 50
 
+  # 2026-11-15: BOTH hosts below now return 410 Gone. Everything is served by
+  # data-api.polymarket.com/v2/leaderboard (time_period day|week|month|all is honoured,
+  # category, sort_by PNL|VOLUME, cursor paging); see adapters/polymarket_global/
+  # leaderboard.py and docs/2026-11-16-feed-repair.md. Historical notes follow.
+  #
   # VERIFIED 2026-09-04 against the live API, which does not behave as its docs suggest:
   #
   #   data-api.polymarket.com/v1/leaderboard

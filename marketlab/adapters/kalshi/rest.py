@@ -62,6 +62,8 @@ class KalshiRestAdapter(Adapter):
         self._fallback_url = settings.sources.kalshi_rest_fallback if env != "demo" else None
         self._using_fallback = False
         self._consecutive_failures = 0
+        self._sign_public = True
+        self._sign_warned = False
 
         self._auth = auth or KalshiAuth(
             settings.secrets.kalshi_api_key_id,
@@ -91,6 +93,21 @@ class KalshiRestAdapter(Adapter):
             return None
         signed_path = f"{_TRADE_API_PATH_PREFIX}{path}"
         return self._auth.headers(method, signed_path, base_url=self.current_base_url)
+
+    def _signer(self, path: str, *, required: bool) -> Any:
+        def make() -> dict[str, str] | None:
+            try:
+                return self._auth_headers("GET", path)
+            except Exception as exc:  # noqa: BLE001
+                if required:
+                    raise
+                if not self._sign_warned:
+                    self._sign_warned = True
+                    log.warning("kalshi_public_signing_disabled", error=str(exc))
+                self._sign_public = False
+                return None
+
+        return make
 
     async def _maybe_fail_over(self) -> None:
         if (
@@ -124,7 +141,15 @@ class KalshiRestAdapter(Adapter):
     ) -> dict[str, Any]:
         if auth:
             self._require_auth()
-        headers = self._auth_headers("GET", path) if auth else None
+        # Public reads are signed too whenever credentials exist. Kalshi meters public
+        # endpoints against the caller's IP budget first and, for a *signed* request
+        # only, falls through to the account's Read bucket (200 tokens/s on Basic,
+        # 10 per call) when the IP budget is spent; unsigned requests just get 429.
+        # Reading market data with a signature changes nothing about order placement,
+        # which this adapter does not implement. A callable re-signs on each retry.
+        headers: Any = None
+        if auth or (self._sign_public and self._auth.is_configured):
+            headers = self._signer(path, required=auth)
         try:
             result = await self._http.get_json(path, params=params, headers=headers, cost=cost)
         except KalshiAuthError:

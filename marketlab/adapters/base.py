@@ -17,6 +17,7 @@ Design rules baked in here, because they're easy to get wrong under deadline pre
 from __future__ import annotations
 
 import abc
+from collections.abc import Callable
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from enum import StrEnum
@@ -161,12 +162,10 @@ class HttpAdapter:
         path: str,
         *,
         params: dict[str, Any] | None = None,
-        headers: dict[str, str] | None = None,
+        headers: dict[str, str] | Callable[[], dict[str, str] | None] | None = None,
         json_body: dict[str, Any] | None = None,
         cost: float = 1.0,
     ) -> dict[str, Any]:
-        await self._rate_limiter.acquire(cost=cost)
-
         @retry(
             reraise=True,
             stop=stop_after_attempt(self._max_attempts),
@@ -174,10 +173,17 @@ class HttpAdapter:
             retry=retry_if_exception(_is_retryable),
         )
         async def _do() -> httpx.Response:
+            # Every attempt - retries included - goes through the token bucket. Retrying
+            # outside it let a 429 storm hammer the venue at full speed: the limiter had
+            # halved its rate, but the retries never asked it (Kalshi 429s, 2026-11-15).
+            await self._rate_limiter.acquire(cost=cost)
+            # `headers` may be a zero-arg callable so signed requests (Kalshi RSA-PSS) get
+            # a fresh timestamp on every attempt instead of replaying a stale signature.
+            attempt_headers = headers() if callable(headers) else headers
             started = self._clock.now()
             try:
                 resp = await self._client.request(
-                    method, path, params=params, headers=headers, json=json_body
+                    method, path, params=params, headers=attempt_headers, json=json_body
                 )
             except (httpx.TransportError, httpx.TimeoutException) as exc:
                 elapsed_ms = (self._clock.now() - started).total_seconds() * 1000
@@ -220,7 +226,7 @@ class HttpAdapter:
         self,
         path: str,
         params: dict[str, Any] | None = None,
-        headers: dict[str, str] | None = None,
+        headers: dict[str, str] | Callable[[], dict[str, str] | None] | None = None,
         cost: float = 1.0,
     ) -> dict[str, Any]:
         return await self._request("GET", path, params=params, headers=headers, cost=cost)

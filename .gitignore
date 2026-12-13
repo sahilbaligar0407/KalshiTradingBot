@@ -40,3 +40,5 @@ Demo.txt
 *private*key*
 *.pem
 Testing.txt
+data/copylab/
+configs/local.yaml

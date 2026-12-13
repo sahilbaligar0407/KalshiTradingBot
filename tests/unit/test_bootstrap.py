@@ -101,3 +101,19 @@ def test_minimum_detectable_effect_shrinks_with_more_samples():
     assert mde_small is not None and mde_large is not None
     assert mde_large < mde_small
     assert minimum_detectable_effect(n=0, std=1.0) is None
+
+
+def test_local_yaml_overrides_default(tmp_path, monkeypatch):
+    import shutil
+
+    from marketlab.settings import CONFIG_DIR, load_settings
+
+    monkeypatch.delenv("MARKETLAB_NO_LOCAL_CONFIG", raising=False)
+    for f in CONFIG_DIR.glob("*.yaml"):
+        if f.name != "local.yaml":
+            shutil.copy(f, tmp_path / f.name)
+    (tmp_path / "local.yaml").write_text("ai:\n  provider: openai\ningest:\n  max_tracked_markets: 7\n", encoding="utf-8")
+    s = load_settings(config_dir=tmp_path)
+    assert s.ai["provider"] == "openai"
+    assert s.ingest["max_tracked_markets"] == 7
+    assert s.ai["runtime_model"]  # untouched defaults survive the merge

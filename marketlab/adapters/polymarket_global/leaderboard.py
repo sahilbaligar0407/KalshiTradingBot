@@ -1,5 +1,25 @@
 """Leaderboard adapter: dynamic Polymarket trader discovery (read-only).
 
+**2026-11-15 migration.** Both surfaces below were retired with HTTP 410:
+``data-api.polymarket.com/v1/leaderboard`` ("Data API v1 has been retired") and
+``lb-api.polymarket.com`` ("Use https://data-api.polymarket.com/v2/leaderboard instead").
+Everything now goes to ``/v2/leaderboard`` (contract: ``/v2/openapi.json``):
+
+* params ``time_period`` (``day``|``week``|``month``|``all``, default ``day``),
+  ``category`` (``overall`` or a Gamma category), ``sort_by`` (``PNL``|``VOLUME``),
+  ``limit`` (first page only, max 1000) and an opaque ``cursor`` - there is no ``offset``;
+* answer ``{"data": [{rank, user_id, user_name, pnl, volume, x_username, verified}],
+  "pagination": {..., "next_cursor"}}``;
+* ``time_period`` IS honoured (day/week/month boards are marked equity change, ``all`` is
+  the realized lifetime ledger), so the old "legacy windows" time dimension is now served
+  by v2 boards: ``get_legacy_profit``/``get_legacy_volume`` keep their names and the
+  ``1d/7d/30d/all`` window labels, but query ``/v2/leaderboard``.
+
+v2 rows are translated back to the v1 field names (``proxyWallet``, ``userName``,
+``xUsername``, ``verifiedBadge``, ``vol``, ``amount``) so every caller keeps working.
+
+The notes below describe the retired v1/legacy hosts and are kept for the record.
+
 Queries both Polymarket leaderboard surfaces and dedupes by wallet:
 
 * the official leaderboard (``data-api.polymarket.com/v1/leaderboard``), which accepts
@@ -72,6 +92,39 @@ OFFICIAL_CANONICAL_PERIOD = "all"
 _TIME_PERIODS = {"day": "DAY", "week": "WEEK", "month": "MONTH", "all": "ALL"}
 _ORDER_BY = {"pnl": "PNL", "vol": "VOL", "volume": "VOL"}
 OFFICIAL_PAGE_SIZE = 50
+#: v2 accepts up to 1000 rows on a first page.
+V2_MAX_LIMIT = 1000
+_V2_TIME_PERIODS = {"day": "day", "week": "week", "month": "month", "all": "all"}
+_V2_SORT = {"pnl": "PNL", "vol": "VOLUME", "volume": "VOLUME"}
+_LEGACY_WINDOW_TO_V2 = {"1d": "day", "7d": "week", "30d": "month", "all": "all"}
+
+
+def _v2_rows(data: Any) -> tuple[list[dict[str, Any]], str | None]:
+    """Unwrap a v2 leaderboard page into v1-shaped rows plus the next cursor."""
+    rows: list[Any] = []
+    cursor: str | None = None
+    if isinstance(data, list):
+        rows = data
+    elif isinstance(data, dict):
+        inner = data.get("data")
+        if isinstance(inner, list):
+            rows = inner
+        pag = data.get("pagination")
+        if isinstance(pag, dict) and pag.get("next_cursor"):
+            cursor = str(pag["next_cursor"])
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        row = dict(r)
+        wallet = r.get("user_id") or r.get("proxy_wallet") or r.get("proxyWallet") or ""
+        row.setdefault("proxyWallet", wallet)
+        row.setdefault("userName", r.get("user_name") or "")
+        row.setdefault("xUsername", r.get("x_username") or "")
+        row.setdefault("verifiedBadge", bool(r.get("verified", False)))
+        row.setdefault("vol", r.get("volume"))
+        out.append(row)
+    return out, cursor
 OFFICIAL_CANONICAL_METRIC = "pnl"
 #: Metrics requested; see module docstring - `vol` is only meaningful for `overall`
 #: (and today isn't actually honored either), but we still sweep it for `overall`.
@@ -146,7 +199,9 @@ class LeaderboardAdapter(Adapter):
         # is always non-empty and no redirect is ever involved.
         split = urlsplit(official_base_url)
         origin = f"{split.scheme}://{split.netloc}"
-        self._official_path = split.path or "/v1/leaderboard"
+        path = split.path or "/v2/leaderboard"
+        # v1 is retired (HTTP 410); quietly upgrade an old configured URL.
+        self._official_path = path.replace("/v1/leaderboard", "/v2/leaderboard")
         self._official = official_http or HttpAdapter(
             origin, name="poly_leaderboard_official", timeout=timeout,
             rate_limiter=rate_limiter, clock=clock,
@@ -172,6 +227,27 @@ class LeaderboardAdapter(Adapter):
     def health(self) -> SourceHealth:
         return self._official.health()
 
+    async def _v2_board(
+        self, *, category: str, period: str, sort: str, n: int
+    ) -> list[dict[str, Any]]:
+        """The top ``n`` rows of one v2 board, following the cursor past 1000."""
+        params = {
+            "category": category.lower(),
+            "time_period": _V2_TIME_PERIODS.get(period.lower(), period.lower()),
+            "sort_by": sort,
+            "limit": min(max(n, 1), V2_MAX_LIMIT),
+        }
+        data = await self._official.get_json(self._official_path, params=params)
+        out, cursor = _v2_rows(data)
+        while cursor and len(out) < n:
+            # A cursor pins its board; restating params is unnecessary.
+            data = await self._official.get_json(self._official_path, params={"cursor": cursor})
+            page, cursor = _v2_rows(data)
+            if not page:
+                break
+            out.extend(page)
+        return out[:n]
+
     async def get_official(
         self,
         *,
@@ -181,38 +257,35 @@ class LeaderboardAdapter(Adapter):
         limit: int = 50,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
-        params = {
-            "category": category.upper(),
-            "timePeriod": _TIME_PERIODS.get(period.lower(), period.upper()),
-            "orderBy": _ORDER_BY.get(metric.lower(), metric.upper()),
-            "limit": min(limit, OFFICIAL_PAGE_SIZE),
-            "offset": offset,
-        }
-        data = await self._official.get_json(self._official_path, params=params)
-        return data if isinstance(data, list) else []
+        rows = await self._v2_board(
+            category=category, period=period,
+            sort=_V2_SORT.get(metric.lower(), metric.upper()), n=offset + limit,
+        )
+        return rows[offset:offset + limit]
 
     async def get_top(
         self, *, category: str = "overall", period: str = "all", metric: str = "pnl", n: int = 100
     ) -> list[dict[str, Any]]:
-        """The top ``n`` of one board, paging 50 at a time."""
-        out: list[dict[str, Any]] = []
-        while len(out) < n:
-            page = await self.get_official(
-                category=category, period=period, metric=metric,
-                limit=min(OFFICIAL_PAGE_SIZE, n - len(out)), offset=len(out),
-            )
-            out.extend(page)
-            if len(page) < OFFICIAL_PAGE_SIZE:
-                break
-        return out[:n]
+        """The top ``n`` of one board (one v2 request up to 1000 rows)."""
+        return await self._v2_board(
+            category=category, period=period, sort=_V2_SORT.get(metric.lower(), metric.upper()), n=n
+        )
+
+    async def _legacy_window(self, *, window: str, sort: str, limit: int) -> list[dict[str, Any]]:
+        rows = await self._v2_board(
+            category="overall", period=_LEGACY_WINDOW_TO_V2.get(window, window), sort=sort, n=limit
+        )
+        for r in rows:
+            r.setdefault("amount", r.get("pnl") if sort == "PNL" else r.get("volume"))
+        return rows
 
     async def get_legacy_profit(self, *, window: str = "30d", limit: int = 50) -> list[dict[str, Any]]:
-        data = await self._legacy.get_json("/profit", params={"window": window, "limit": limit})
-        return data if isinstance(data, list) else []
+        """Formerly ``lb-api /profit``; now the v2 PNL board for the matching window."""
+        return await self._legacy_window(window=window, sort="PNL", limit=limit)
 
     async def get_legacy_volume(self, *, window: str = "30d", limit: int = 50) -> list[dict[str, Any]]:
-        data = await self._legacy.get_json("/volume", params={"window": window, "limit": limit})
-        return data if isinstance(data, list) else []
+        """Formerly ``lb-api /volume``; now the v2 VOLUME board for the matching window."""
+        return await self._legacy_window(window=window, sort="VOLUME", limit=limit)
 
     def _rows_from_official(
         self, raw_rows: Sequence[dict[str, Any]], *, category: str, period: str, metric: str, now: datetime
@@ -303,7 +376,10 @@ class LeaderboardAdapter(Adapter):
                 continue
             rows.extend(
                 self._rows_from_official(
-                    raw, category=category, period="ignored", metric="ignored", now=now
+                    # v2 honours time_period, so these rows are genuinely the all-time
+                    # PNL board (they were labelled "ignored" while v1 ignored it).
+                    raw, category=category, period=OFFICIAL_CANONICAL_PERIOD,
+                    metric=OFFICIAL_CANONICAL_METRIC, now=now
                 )
             )
 

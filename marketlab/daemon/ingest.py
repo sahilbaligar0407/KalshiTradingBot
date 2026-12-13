@@ -570,6 +570,10 @@ class IngestService:
         self._poly_us_seen: set[str] = set()
         #: Kalshi trade ids already enqueued (bounded, oldest evicted first).
         self._seen_trade_ids: OrderedDict[str, None] = OrderedDict()
+        # Wallet activity is re-polled on rotation and always returns the newest rows
+        # again; before this every poll re-emitted (and re-stored) the same trades - the
+        # October DB holds 903,817 trader_actions rows for 49,669 distinct trades.
+        self._seen_activity: OrderedDict[str, None] = OrderedDict()
         #: Shared with the runner (set by the supervisor); filled by _loop_poly_holdings.
         self.holdings_book: Any | None = None
         #: Match discovery state: the Kalshi catalogue index (rebuilt hourly), the
@@ -1001,7 +1005,41 @@ class IngestService:
         if limit is None:
             limit = int(self._cfg.get("poly_market_limit", 500))
         try:
-            raw_list = await self.poly_gamma.get_markets(limit=limit, closed=False, order="volume24hr", ascending=False)
+            # Gamma silently caps a page at 100 rows (limit=500 returns 100), so the
+            # "500-market mirror" was really 100 and held only ~4 of a Sunday's NFL
+            # moneylines: the sports matcher found 2 upcoming pairs. Page by offset, then
+            # add the game-winner (moneyline) markets the structural matcher can certify.
+            raw_list: list[dict[str, Any]] = []
+            seen_ids: set[str] = set()
+
+            def _take(batch: list[dict[str, Any]]) -> None:
+                for raw in batch:
+                    key = str(raw.get("conditionId") or raw.get("id") or "")
+                    if key and key not in seen_ids:
+                        seen_ids.add(key)
+                        raw_list.append(raw)
+
+            page = 100
+            for offset in range(0, max(limit, page), page):
+                batch = await self.poly_gamma.get_markets(
+                    limit=page, offset=offset, closed=False, order="volume24hr", ascending=False
+                )
+                _take(batch)
+                if len(batch) < page:
+                    break
+            moneyline_pages = int(self._cfg.get("poly_moneyline_pages", 4))
+            for offset in range(0, moneyline_pages * page, page):
+                try:
+                    batch = await self.poly_gamma.get_markets(
+                        limit=page, offset=offset, closed=False, order="volume24hr", ascending=False,
+                        extra_params={"sports_market_types": "moneyline"},
+                    )
+                except Exception as exc:  # noqa: BLE001 - the main pass already landed
+                    log.warning("poly_moneyline_pass_failed", error=str(exc))
+                    break
+                _take(batch)
+                if len(batch) < page:
+                    break
             normalized: list[NormalizedMarket] = []
             for raw in raw_list:
                 try:
@@ -1012,15 +1050,24 @@ class IngestService:
             mirror_cfg = (self.settings.universes or {}).get("polymarket_mirror") or {}
             cap = int(mirror_cfg.get("max_tracked_markets", 300))
             selected = normalized[:cap]
+            # The live registry is one LRU shared with the Kalshi tracked set (sized
+            # 2 x max_tracked_markets), so only the top of the mirror goes in it - more
+            # would evict Kalshi markets. Every fetched market still lands in the store,
+            # which is the catalogue the cross-venue matchers read; matched legs are put
+            # in the registry by the matcher itself.
+            registry_cap = int(self._cfg.get("poly_registry_markets", 100))
             now = self.clock.now()
             rows_out: list[dict[str, Any]] = []
-            for m in selected:
-                self.markets.upsert(m)
+            for i, m in enumerate(selected + normalized[cap:]):
+                if i < registry_cap:
+                    self.markets.upsert(m)
+                    self._enqueue(market_update_event(m, self.clock, "poly_gamma"))
                 if self.store is not None:
                     with contextlib.suppress(Exception):
                         self.store.upsert_market(m)
-                self._enqueue(market_update_event(m, self.clock, "poly_gamma"))
                 rows_out.append(market_to_parquet_row(m, now))
+                if i % 200 == 199:
+                    await asyncio.sleep(0)
             await self._write_parquet("market_metadata", rows_out)
 
             self.health.record_message("poly_gamma")
@@ -1035,8 +1082,15 @@ class IngestService:
         all_poly = [m for m in self.markets.all() if m.venue is Venue.POLY_GLOBAL]
         # Markets with an approved Kalshi twin first: those are the books cross-venue and
         # copy trading actually read. The rest fill whatever sample remains.
-        matched = list({**self.matched_poly_markets, **self.discovered_poly}.values())
-        rest = [m for m in all_poly if m.canonical_id not in self.matched_poly_ids]
+        # Markets past their close time have no CLOB book (404 "No orderbook exists");
+        # stale October twins restored from the store used to fill the whole sample.
+        now = self.clock.now()
+
+        def _live(m: NormalizedMarket) -> bool:
+            return m.close_time is None or m.close_time > now
+
+        matched = [m for m in {**self.matched_poly_markets, **self.discovered_poly}.values() if _live(m)]
+        rest = [m for m in all_poly if m.canonical_id not in self.matched_poly_ids and _live(m)]
         poly_markets = (matched[: sample * 2] + rest)[: max(sample, min(len(matched), sample * 2))]
         if not poly_markets:
             return
@@ -1090,6 +1144,12 @@ class IngestService:
                 with contextlib.suppress(Exception):
                     self.store.save_leaderboard_snapshot(store_rows)
             self._tracked_wallets.update(r.wallet for r in rows if r.wallet)
+            if not rows:
+                # snapshot_all swallows per-board failures; an empty sweep (every board
+                # 410 Gone, as in November 2026) must not read as a healthy feed.
+                self.health.record_error("poly_leaderboard", RuntimeError("leaderboard sweep returned no rows"))
+                log.warning("ingest_leaderboard_empty")
+                return
             self.health.record_message("poly_leaderboard")
             result.leaderboard_rows = len(rows)
         except Exception as exc:  # noqa: BLE001
@@ -1113,6 +1173,20 @@ class IngestService:
         for wallet in picked:
             try:
                 async for event in self.poly_data.iter_trader_actions(wallet, page_size=10, max_pages=1):
+                    key = "|".join((
+                        event.wallet, event.transaction_hash, event.poly_market_id,
+                        str(event.size), str(event.price), event.action,
+                    ))
+                    if key in self._seen_activity:
+                        continue
+                    self._seen_activity[key] = None
+                    # A wallet's newest rows can be days old (and are all "new" after a
+                    # restart); copying them as if just seen would fake a fresh signal.
+                    age = (event.first_seen_time - event.event_time).total_seconds()
+                    if age > self._seconds("poly_activity_max_age_seconds", 3600.0):
+                        continue
+                    if len(self._seen_activity) > 200_000:
+                        self._seen_activity.popitem(last=False)
                     self._enqueue(event)
                     if self.store is not None:
                         from marketlab.storage.state import TraderActionRecord
@@ -1486,6 +1560,8 @@ class IngestService:
                 market = self.store.get_market(cid)
                 if market is None or str(market.status.value) != "open":
                     continue
+                if market.close_time is not None and market.close_time <= self.clock.now():
+                    continue  # the store never hears that a market closed; its clock does
                 bucket[cid] = market
                 if self.markets.get(cid) is None:
                     self.markets.upsert(market)
@@ -1830,13 +1906,17 @@ class IngestService:
                 todo = sorted(pool, key=lambda r: (r[0] in scored, scored.get(r[0], "")))[:batch]
                 done = 0
                 for wallet, username, _best in todo:
-                    rows: list[dict[str, Any]] = []
-                    for offset in range(0, 200, 50):
-                        page = await self.poly_data.get_closed_positions(wallet, limit=50, offset=offset)
-                        rows.extend(page)
-                        await self.clock.sleep(0.5)
-                        if len(page) < 50:
-                            break
+                    # Data API v2 pages by cursor and serves up to 1000 rows per page,
+                    # so the newest 200 closed positions are one request now.
+                    try:
+                        rows: list[dict[str, Any]] = await self.poly_data.get_closed_positions(
+                            wallet, limit=200
+                        )
+                    except Exception as exc:  # noqa: BLE001 - one wallet must not stop the batch
+                        log.warning("trader_scoring_wallet_failed", wallet=wallet, error=str(exc))
+                        continue
+                    self.health.record_message("poly_data")
+                    await self.clock.sleep(0.5)
                     analysis = analyze_closed_positions(wallet, rows, self.clock.now(), username or "")
                     self.store.save_trader_score(analysis.as_row())
                     done += 1

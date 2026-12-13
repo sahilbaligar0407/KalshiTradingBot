@@ -57,7 +57,7 @@ class Secrets(BaseSettings):
 
     #: Remote second-opinion tier. Hard-capped per UTC day; 0 disables it entirely.
     openai_api_key: str = ""
-    openai_model: str = "gpt-4.1-nano"
+    openai_model: str = "gpt-6-luna"
     openai_daily_budget_usd: str = "0.02"
 
     #: Jev: any OpenAI-compatible endpoint. Unset URL => no Jev arms are created.
@@ -160,8 +160,8 @@ class SourcesConfig(BaseModel):
     poly_gamma: str = "https://gamma-api.polymarket.com"
     poly_clob: str = "https://clob.polymarket.com"
     poly_data: str = "https://data-api.polymarket.com"
-    poly_leaderboard: str = "https://data-api.polymarket.com/v1/leaderboard"
-    poly_lb_legacy: str = "https://lb-api.polymarket.com"
+    poly_leaderboard: str = "https://data-api.polymarket.com/v2/leaderboard"  # v1 retired (410) 2026-11
+    poly_lb_legacy: str = "https://lb-api.polymarket.com"  # retired (410); windows now served by v2
     poly_geoblock: str = "https://polymarket.com/api/geoblock"
     poly_us_rest: str = "https://gateway.polymarket.us"  # keyless public API (/v1)
     gdelt_doc: str = "https://api.gdeltproject.org/api/v2/doc/doc"
@@ -254,6 +254,10 @@ def load_settings(profile: str | None = None, config_dir: Path | None = None) ->
     merged = _load_yaml(cdir / "default.yaml")
     profile = profile or os.getenv("MARKETLAB_PROFILE", "paper")
     merged = _deep_merge(merged, _load_yaml(cdir / f"{profile}.yaml"))
+    # Machine-local overrides (gitignored): lets one box run lighter than the committed
+    # defaults without touching them. Skipped when MARKETLAB_NO_LOCAL_CONFIG is set.
+    if not os.getenv("MARKETLAB_NO_LOCAL_CONFIG"):
+        merged = _deep_merge(merged, _load_yaml(cdir / "local.yaml"))
 
     secrets = Secrets()
     mode_name = os.getenv("MARKETLAB_MODE", merged.get("mode", secrets.marketlab_mode))
