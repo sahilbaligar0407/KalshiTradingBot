@@ -32,8 +32,8 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from marketlab.ai.provider import LLMProvider, detect_provider
-from marketlab.ai.stack import AIStack, build_ai_stack
+from marketlab.ai.provider import DisabledProvider, LLMProvider, detect_provider
+from marketlab.ai.stack import AIStack, ai_provider_is_openai, build_ai_stack
 from marketlab.clock import Clock, LiveClock
 from marketlab.core.broker import Broker, Mode
 from marketlab.core.events import (
@@ -250,8 +250,12 @@ class Supervisor:
         self.store = StateStore.open(self.settings.db_path)
         self.async_store = AsyncStateStore(self.store)
         self.parquet = AsyncParquetWriter(ParquetWriter(self.settings.parquet_dir))
-        await _ensure_ollama_running(self.settings.sources.ollama_base)
-        self.ai_provider = await detect_provider(self.settings)
+        if ai_provider_is_openai(self.settings):
+            # ai.provider: openai -> never touch Ollama; the laptop stays free.
+            self.ai_provider = DisabledProvider()
+        else:
+            await _ensure_ollama_running(self.settings.sources.ollama_base)
+            self.ai_provider = await detect_provider(self.settings)
         log.info("ai_provider_ready", provider=self.ai_provider.name, model=self.ai_provider.model)
 
         self.health = HealthMonitor(self.clock, store=self.store)
@@ -391,7 +395,8 @@ class Supervisor:
             )
             return []
         try:
-            return list(generate_variants(self.settings.strategies, self.settings.universes))
+            ai_on = bool((self.settings.ai or {}).get("enabled", True))
+            return list(generate_variants(self.settings.strategies, self.settings.universes, ai_enabled=ai_on))
         except Exception as exc:  # noqa: BLE001
             log.error("generate_variants_failed", error=str(exc), exc_info=True)
             return []

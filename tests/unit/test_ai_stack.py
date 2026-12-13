@@ -38,7 +38,7 @@ def test_arms_need_every_tier():
     assert stack.resolve("jev") is None
     assert stack.resolve("jev_hybrid") is None
     assert stack.resolve("nonsense") is None
-    assert stack.available_stacks() == ["local", "hybrid"]
+    assert stack.available_stacks() == ["local", "hybrid", "openai"]
     assert _stack("local").available_stacks() == ["local"]
 
 
@@ -78,3 +78,34 @@ async def test_assessment_cache_shares_inflight_and_fresh_results():
     clock.advance(61)
     await cache.get_or_compute(("p", "m"), 60, compute)
     assert calls == 2
+
+
+def test_openai_only_arm():
+    stack = _stack("openai")
+    assert stack.available_stacks() == ["openai"]
+    assert stack.resolve("openai") == (stack.providers["openai"], None)
+
+
+def test_ai_provider_switch():
+    from types import SimpleNamespace
+
+    from marketlab.ai.stack import ai_provider_is_openai
+
+    assert ai_provider_is_openai(SimpleNamespace(ai={"provider": "OpenAI"}))
+    assert not ai_provider_is_openai(SimpleNamespace(ai={}))
+    assert not ai_provider_is_openai(SimpleNamespace(ai={"provider": "local"}))
+
+
+async def test_build_ai_stack_openai_only_skips_local(monkeypatch):
+    from types import SimpleNamespace
+
+    from marketlab.ai.stack import build_ai_stack
+
+    secrets = SimpleNamespace(
+        openai_api_key="k", openai_model="gpt-6-luna", openai_daily_budget_usd="0.90",
+        jev_base_url="http://jev.test", jev_api_key="", jev_model="",
+    )
+    settings = SimpleNamespace(ai={"provider": "openai", "runtime_model": "qwen2.5:3b-instruct"}, secrets=secrets)
+    stack = await build_ai_stack(settings, DisabledProvider(), SimulatedClock(TS), lambda _c: None)
+    assert list(stack.providers) == ["openai"]
+    assert stack.available_stacks() == ["openai"]

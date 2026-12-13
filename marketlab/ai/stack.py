@@ -16,7 +16,10 @@ A sleeve names its arm with the ``ai_stack`` parameter:
 ``hybrid``            local              openai
 ``jev``               jev                --
 ``jev_hybrid``        jev                openai
+``openai``            openai             --
 ====================  =================  ===================
+
+``ai.provider: openai`` (configs) builds no local tier at all, so only ``openai`` runs.
 
 Arms whose providers are not configured are simply not created, so the tournament
 compares exactly the stacks that can run. The two caches here are what make the stack
@@ -56,6 +59,7 @@ STACKS: dict[str, tuple[str, str | None]] = {
     "hybrid": ("local", "openai"),
     "jev": ("jev", None),
     "jev_hybrid": ("jev", "openai"),
+    "openai": ("openai", None),
 }
 
 _STOPWORDS = frozenset(
@@ -233,6 +237,12 @@ class AIStack:
         return [name for name in STACKS if self.resolve(name) is not None]
 
 
+def ai_provider_is_openai(settings: Any) -> bool:
+    """True when ``ai.provider`` selects OpenAI as the only tier (no local Ollama)."""
+    ai_cfg = dict(getattr(settings, "ai", {}) or {})
+    return str(ai_cfg.get("provider", "")).strip().lower() == "openai"
+
+
 async def build_ai_stack(
     settings: Any,
     detected: LLMProvider,
@@ -252,9 +262,12 @@ async def build_ai_stack(
 
     ai_cfg = dict(getattr(settings, "ai", {}) or {})
     providers: dict[str, LLMProvider] = {}
+    openai_only = ai_provider_is_openai(settings)
 
     runtime_model = str(ai_cfg.get("runtime_model") or "")
-    if detected.name == "disabled" and runtime_model:
+    if openai_only:
+        log.info("ai.stack.openai_only", detail="ai.provider=openai: no local model tier")
+    elif detected.name == "disabled" and runtime_model:
         # Ollama was not answering at boot (still starting, or briefly busy). The stack
         # is built once per process, so dropping the tier here would silently remove the
         # local arms for the whole run. Register it anyway: calls abstain (= no trade)
@@ -279,7 +292,7 @@ async def build_ai_stack(
                 log.warning("ai.stack.runtime_model_missing", model=runtime_model, using=detected.model)
         providers["local"] = local
 
-    jev = build_jev_provider(settings)
+    jev = None if openai_only else build_jev_provider(settings)
     if jev is not None:
         providers["jev"] = jev
     openai = build_openai_provider(settings)
@@ -297,6 +310,7 @@ async def build_ai_stack(
 
 __all__ = [
     "STACKS",
+    "ai_provider_is_openai",
     "build_ai_stack",
     "AIStack",
     "AssessmentCache",

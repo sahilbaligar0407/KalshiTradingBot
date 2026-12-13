@@ -220,20 +220,21 @@ strategies:
     #                 (budget-capped by OPENAI_DAILY_BUDGET_USD; out of budget => no trade)
     #   jev         - Jev only            (created only when JEV_BASE_URL is set)
     #   jev_hybrid  - Jev + OpenAI check  (created only when JEV_BASE_URL is set)
+    #   openai      - OpenAI only, daily-capped (the only arm when ai.provider: openai)
     # Every variant of an arm shares one inference per market, so adding entry/evidence
     # variants costs no extra model time.
     variants:
       # Measured 2026-10-04: qwen2.5:3b (local) mostly answers 0.5 (abstained) or 0.0 at
       # ~100% confidence, so `local` is expected to lose; `hybrid` needs the OpenAI check
       # to agree before trading. gpt-oss:20b did not load in 8 min on this laptop.
-      ai_stack: [local, hybrid, jev, jev_hybrid]
+      ai_stack: [local, hybrid, jev, jev_hybrid, openai]
       entry_edge: [0.06, 0.10]
       min_confidence: [0.6]
       # 0 = the model may lean on background knowledge alone; 1 = needs live evidence.
       min_evidence_items: [0, 1]
-      scheduled_refresh_seconds: [3600]
+      scheduled_refresh_seconds: [7200]
       max_markets_per_pass: [3]
-    variant_limit: 16
+    variant_limit: 20
     requires_ai: true
 
   public_statement_event:

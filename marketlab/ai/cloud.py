@@ -38,6 +38,11 @@ log = get_logger(__name__)
 #: USD per 1M tokens, (input, output). Unknown models are priced at the most expensive
 #: listed rate so an unrecognised model can only ever under-spend the budget.
 MODEL_PRICES_PER_M: dict[str, tuple[Decimal, Decimal]] = {
+    # Verified against developers.openai.com/api/docs/pricing on 2026-12-12. gpt-4.1-nano
+    # and gpt-5-nano are shut down there; gpt-6-luna is the cheapest model still served.
+    "gpt-6-luna": (Decimal("0.10"), Decimal("0.50")),
+    "gpt-5.6-luna": (Decimal("0.20"), Decimal("1.20")),
+    "gpt-5.4-nano": (Decimal("0.20"), Decimal("1.25")),
     "gpt-4.1-nano": (Decimal("0.10"), Decimal("0.40")),
     "gpt-4o-mini": (Decimal("0.15"), Decimal("0.60")),
     "gpt-4.1-mini": (Decimal("0.40"), Decimal("1.60")),
@@ -80,13 +85,27 @@ class SpendLedger:
     def _today() -> str:
         return datetime.now(UTC).date().isoformat()
 
+    def _reload(self) -> None:
+        """Re-read the file so every process sharing it (the daemon and CopyLab) sees the
+        other's spend; the in-memory copy alone would overwrite it on the next write."""
+        try:
+            self._spent = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+
     def spent_today(self) -> Decimal:
+        self._reload()
         return Decimal(self._spent.get(self._today(), "0"))
 
     def remaining(self) -> Decimal:
         return max(Decimal("0"), self.daily_cap - self.spent_today())
 
+    def add_spend(self, amount: Decimal) -> None:
+        """Synchronous booking for callers outside the event loop (CopyLab)."""
+        self._add(amount)
+
     def _add(self, amount: Decimal) -> None:
+        self._reload()
         day = self._today()
         self._spent[day] = str(Decimal(self._spent.get(day, "0")) + amount)
         # Keep a short history only; this is a budget, not an accounting system.
@@ -167,6 +186,12 @@ class ChatCompletionsProvider(LLMProvider):
         self._client = client or httpx.AsyncClient(timeout=None)
         self._owns_client = client is None
         self._schema_unsupported = False
+        #: Newer OpenAI models reject ``max_tokens`` / a non-default ``temperature``;
+        #: both flags flip once, on the first 400 that names the parameter.
+        self._use_completion_tokens = False
+        self._drop_temperature = False
+        #: After a rejected key / unknown model, stop calling for a while (nothing billed).
+        self._blocked_until = 0.0
 
     @property
     def ledger(self) -> SpendLedger | None:
@@ -216,6 +241,9 @@ class ChatCompletionsProvider(LLMProvider):
             json.dumps([system, prompt, schema, self.model], sort_keys=True, default=str).encode()
         ).hexdigest()[:16]
 
+        if time.monotonic() < self._blocked_until:
+            return self._abstain(prompt_hash, started, "provider_rejected_recently")
+
         reserved = Decimal("0")
         if self._ledger is not None:
             reserved = self._worst_case_cost(len(prompt) + len(system or "") + len(json.dumps(schema or {})))
@@ -223,6 +251,7 @@ class ChatCompletionsProvider(LLMProvider):
                 return self._abstain(prompt_hash, started, "budget_exhausted")
 
         usage = _Usage(None, None)
+        refund = False
         try:
             async with self._sem:
                 text, usage = await asyncio.wait_for(
@@ -230,11 +259,21 @@ class ChatCompletionsProvider(LLMProvider):
                 )
         except TimeoutError:
             return self._abstain(prompt_hash, started, "timeout")
+        except httpx.HTTPStatusError as exc:
+            # A 4xx (bad key, unknown model) was rejected before any tokens were billed:
+            # refund the reservation instead of burning the cap on calls that cost nothing.
+            code = exc.response.status_code
+            if 400 <= code < 500 and code != 429:
+                refund = True
+                if code in (401, 403, 404):
+                    self._blocked_until = time.monotonic() + 600
+            return self._abstain(prompt_hash, started, f"error: HTTP {code}")
         except Exception as exc:  # noqa: BLE001 - a remote failure must never reach the engine
             return self._abstain(prompt_hash, started, f"error: {type(exc).__name__}: {exc}")
         finally:
             if self._ledger is not None:
-                await self._ledger.settle(reserved, self._actual_cost(usage, reserved))
+                actual = Decimal("0") if refund else self._actual_cost(usage, reserved)
+                await self._ledger.settle(reserved, actual)
 
         parsed = _extract_json(text) if schema is not None else None
         if self._ledger is not None:
@@ -262,11 +301,8 @@ class ChatCompletionsProvider(LLMProvider):
         messages: list[dict[str, str]] = []
         if system:
             messages.append({"role": "system", "content": system})
-        body: dict[str, Any] = {
-            "model": self.model,
-            "temperature": temperature,
-            "max_tokens": self._max_out,
-        }
+        body: dict[str, Any] = {"model": self.model}
+        self._apply_limits(body, temperature)
         if schema is not None and not self._schema_unsupported:
             body["response_format"] = {
                 "type": "json_schema",
@@ -274,6 +310,9 @@ class ChatCompletionsProvider(LLMProvider):
             }
             body["messages"] = [*messages, {"role": "user", "content": prompt}]
             resp = await self._post(body)
+            if resp.status_code == 400 and self._learn_param_error(resp.text):
+                self._apply_limits(body, temperature)
+                resp = await self._post(body)
             if resp.status_code == 400:
                 # Many OpenAI-compatible servers reject response_format; fall back to
                 # stating the schema in the prompt and remember not to try again.
@@ -292,8 +331,31 @@ class ChatCompletionsProvider(LLMProvider):
             )
         body["messages"] = [*messages, {"role": "user", "content": content}]
         resp = await self._post(body)
+        if resp.status_code == 400 and self._learn_param_error(resp.text):
+            self._apply_limits(body, temperature)
+            resp = await self._post(body)
         resp.raise_for_status()
         return self._unpack(resp.json())
+
+    def _apply_limits(self, body: dict[str, Any], temperature: float) -> None:
+        body.pop("max_tokens", None)
+        body.pop("max_completion_tokens", None)
+        body["max_completion_tokens" if self._use_completion_tokens else "max_tokens"] = self._max_out
+        if self._drop_temperature:
+            body.pop("temperature", None)
+        else:
+            body["temperature"] = temperature
+
+    def _learn_param_error(self, detail: str) -> bool:
+        """True when a 400 named a parameter we can adapt; the caller retries once."""
+        changed = False
+        if "max_completion_tokens" in detail and not self._use_completion_tokens:
+            self._use_completion_tokens = changed = True
+        if "temperature" in detail and not self._drop_temperature:
+            self._drop_temperature = changed = True
+        if changed:
+            log.info("ai.cloud.param_adapted", provider=self.name, detail=detail[:160])
+        return changed
 
     @staticmethod
     def _unpack(data: dict[str, Any]) -> tuple[str, _Usage]:
@@ -338,9 +400,9 @@ def build_openai_provider(settings: Settings, ledger_path: Path | None = None) -
         name="openai",
         base_url="https://api.openai.com/v1",
         api_key=secrets.openai_api_key,
-        model=secrets.openai_model or "gpt-4.1-nano",
+        model=secrets.openai_model or "gpt-6-luna",
         ledger=ledger,
-        max_output_tokens=500,
+        max_output_tokens=1500,  # headroom for reasoning tokens, which bill as output
         concurrency=1,
     )
 

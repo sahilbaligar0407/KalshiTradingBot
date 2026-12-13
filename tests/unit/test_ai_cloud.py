@@ -103,3 +103,65 @@ def test_extract_json_tolerates_wrappers():
 
 def test_unknown_model_priced_conservatively():
     assert price_for("some-new-model") >= price_for("gpt-4.1-nano")
+
+
+async def test_adapts_to_models_that_reject_max_tokens_and_temperature():
+    bodies = []
+
+    def handler(req):
+        body = json.loads(req.content)
+        bodies.append(body)
+        if "max_tokens" in body:
+            return httpx.Response(400, json={"error": {"message": "Use 'max_completion_tokens' instead of max_tokens"}})
+        if "temperature" in body:
+            return httpx.Response(400, json={"error": {"message": "Unsupported value: 'temperature'"}})
+        return _ok('{"p_yes": 0.3}')
+
+    provider = _provider(handler)
+    resp = await provider.generate("prompt", schema=SCHEMA)
+    assert resp.parsed == {"p_yes": 0.3}
+    assert "max_tokens" not in bodies[-1] and "temperature" not in bodies[-1]
+    assert bodies[-1]["max_completion_tokens"] > 0
+    n = len(bodies)
+    await provider.generate("prompt", schema=SCHEMA)
+    assert len(bodies) == n + 1  # learned: no doomed first attempt
+
+
+async def test_cap_survives_restart_and_blocks_all_calls(tmp_path):
+    path = tmp_path / "s.json"
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return _ok('{"p_yes": 0.7}', 1000, 100)
+
+    cap = Decimal("0.002")
+    first = _provider(handler, SpendLedger(path, cap))
+    while True:
+        resp = await first.generate("prompt", schema=SCHEMA)
+        if resp.parsed is None:
+            break
+    n = len(calls)
+    assert n > 0
+    # A fresh process re-reads the ledger file: still capped, nothing is sent.
+    second = _provider(handler, SpendLedger(path, cap))
+    resp = await second.generate("prompt", schema=SCHEMA)
+    assert resp.raw["reason"] == "budget_exhausted"
+    assert len(calls) == n
+    assert SpendLedger(path, cap).spent_today() <= cap
+
+
+async def test_rejected_key_is_refunded_and_backs_off(tmp_path):
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(401, json={"error": {"message": "Incorrect API key"}})
+
+    ledger = SpendLedger(tmp_path / "s.json", Decimal("0.90"))
+    provider = _provider(handler, ledger)
+    for _ in range(5):
+        resp = await provider.generate("prompt", schema=SCHEMA)
+        assert resp.parsed is None
+    assert ledger.spent_today() == 0
+    assert len(calls) == 1  # backed off after the first 401
