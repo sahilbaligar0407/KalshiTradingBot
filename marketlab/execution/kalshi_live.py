@@ -32,7 +32,9 @@ live here, where this team owns them.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -41,6 +43,7 @@ from marketlab.clock import Clock
 from marketlab.core.broker import Broker, Mode
 from marketlab.core.instruments import NormalizedMarket, OrderBook, Side, probability_to_cents
 from marketlab.core.orders import (
+    Action,
     Order,
     OrderIntent,
     OrderStatus,
@@ -53,6 +56,62 @@ from marketlab.execution.live_limits import LiveLedger, LiveLimiter
 from marketlab.execution.paper_broker import KalshiFeeCalculator
 from marketlab.execution.risk_gateway import KILL_SWITCH_PATH, RiskGateway
 from marketlab.settings import LIVE_ARM_TOKEN, Settings
+
+
+#: Kalshi retired the legacy `/portfolio/orders` WRITE endpoints (create, cancel, amend,
+#: decrease): they now answer ``410 Gone`` / ``deprecated_v1_order_endpoint``. Orders go to
+#: the V2 endpoints below. Reads (`GET /portfolio/orders`, fills, positions, balance) stay.
+#: Source: docs.kalshi.com create-order-v2 / cancel-order-v2 / order_errors (2026-12-13).
+ORDER_CREATE_PATH = "/portfolio/events/orders"
+ORDER_CANCEL_PATH = "/portfolio/events/orders/{order_id}"
+
+#: Seconds between repeats of the same (strategy, reason) refusal alert.
+REFUSAL_ALERT_INTERVAL = timedelta(hours=1)
+
+_CLIENT_ID_BAD = re.compile(r"[^A-Za-z0-9_\-:+=/]")
+
+
+def _dollars(price: Decimal) -> str:
+    """Fixed-point dollar string, 4 decimals (docs accept 2 to 4)."""
+    return f"{price.quantize(Decimal('0.0001')):.4f}"
+
+
+def build_order_v2_payload(intent: OrderIntent, ticker: str) -> dict:
+    """Kalshi V2 create-order body for one intent.
+
+    V2 has ONE book per market quoted on the YES leg: ``side`` is ``bid`` (buy YES) or
+    ``ask`` (sell YES) and ``price`` is always the YES price. So buying NO at q is an
+    ask at 1-q and selling NO at q is a bid at 1-q. A MARKET intent has no V2 type, so it
+    becomes an IOC limit at the worst price (it still fills at the resting prices).
+    """
+    buy = intent.action is Action.BUY
+    yes_leg = intent.side is Side.YES
+    bid = buy == yes_leg  # buy YES or sell NO -> bid; sell YES or buy NO -> ask
+    if intent.order_type is OrderType.LIMIT and intent.limit_price is not None:
+        own = Decimal(probability_to_cents(intent.limit_price)) / 100
+        yes_price = own if yes_leg else Decimal(1) - own
+        tif = intent.time_in_force
+    else:
+        yes_price = Decimal("0.99") if bid else Decimal("0.01")
+        tif = TimeInForce.IOC
+    if tif is TimeInForce.IOC:
+        tif_value = "immediate_or_cancel"
+    elif tif is TimeInForce.FOK:
+        tif_value = "fill_or_kill"
+    else:
+        tif_value = "good_till_canceled"
+    payload: dict = {
+        "ticker": ticker,
+        "side": "bid" if bid else "ask",
+        "count": f"{Decimal(intent.quantity):.2f}",
+        "price": _dollars(yes_price),
+        "time_in_force": tif_value,
+        "self_trade_prevention_type": "taker_at_cross",
+    }
+    client_id = _CLIENT_ID_BAD.sub("_", str(intent.intent_id))[:64]
+    if client_id:
+        payload["client_order_id"] = client_id
+    return payload
 
 
 class LiveTradingBlocked(RuntimeError):
@@ -159,6 +218,7 @@ class KalshiLiveBroker(Broker):
         )
 
         self._orders: dict[str, Order] = {}
+        self._refusal_last_alert: dict[tuple[str, str], object] = {}
         self.rejected_orders = 0
         #: Test hook: proves a blocked submit/cancel/query never dials out.
         self.network_calls_made = 0
@@ -211,12 +271,24 @@ class KalshiLiveBroker(Broker):
         self.rejected_orders += 1
         return order
 
+    def _alert_refusal(self, strategy_id: str, reason: str, message: str) -> bool:
+        """Write the alert/log line at most once per hour per (strategy, reason)."""
+        now = self.clock.now()
+        key = (strategy_id, reason)
+        last = self._refusal_last_alert.get(key)
+        if last is not None and now - last < REFUSAL_ALERT_INTERVAL:  # type: ignore[operator]
+            return False
+        self._refusal_last_alert[key] = now
+        self.limiter.alert("warning", message)
+        return True
+
     async def submit(self, intent: OrderIntent) -> Order:
         self._check_static_or_raise("submit")
 
         # Allowlist first: a strategy that is not on the list never gets near the venue.
         if not self.limiter.allowed(intent.strategy_id):
-            self.limiter.alert("warning", f"LIVE order refused: strategy {intent.strategy_id} is not on the allowlist")
+            self._alert_refusal(intent.strategy_id, "allowlist",
+                                f"LIVE order refused: strategy {intent.strategy_id} is not on the allowlist")
             return self._reject(intent, RejectReason.MODE_FORBIDDEN,
                                 f"strategy {intent.strategy_id} is not in live.strategy_allowlist")
 
@@ -264,22 +336,13 @@ class KalshiLiveBroker(Broker):
             await asyncio.sleep(every_seconds)
 
     async def _place_order(self, intent: OrderIntent, market: NormalizedMarket) -> Order:
-        payload: dict = {
-            "ticker": market.venue_market_id,
-            "action": intent.action.value,
-            "side": intent.side.value,
-            "count": intent.quantity,
-            "type": intent.order_type.value,
-        }
-        if intent.order_type is OrderType.LIMIT and intent.limit_price is not None:
-            cents = probability_to_cents(intent.limit_price)
-            payload["yes_price" if intent.side is Side.YES else "no_price"] = cents
-        if intent.time_in_force is TimeInForce.IOC:
-            payload["time_in_force"] = "immediate_or_cancel"
+        payload = build_order_v2_payload(intent, market.venue_market_id)
 
         self.network_calls_made += 1
-        response = await self.rest_adapter.request("POST", "/portfolio/orders", json=payload)
-        venue_order_id = str(response.get("order", {}).get("order_id", "")) or None
+        response = await self.rest_adapter.request("POST", ORDER_CREATE_PATH, json=payload)
+        body = response if isinstance(response, dict) else {}
+        # V2 returns order_id at the top level; tolerate the old {"order": {...}} wrapper.
+        venue_order_id = str(body.get("order_id") or (body.get("order") or {}).get("order_id") or "") or None
 
         order = Order(
             intent_id=intent.intent_id,
@@ -306,7 +369,11 @@ class KalshiLiveBroker(Broker):
             return order
         self._check_static_or_raise("cancel")
         self.network_calls_made += 1
-        await self.rest_adapter.request("DELETE", f"/portfolio/orders/{order.venue_order_id}")
+        market = self.market_provider(order.canonical_id)
+        params = {"market_ticker": market.venue_market_id} if market is not None else None
+        await self.rest_adapter.request(
+            "DELETE", ORDER_CANCEL_PATH.format(order_id=order.venue_order_id), params=params
+        )
         order = order.model_copy(update={"status": OrderStatus.CANCELED})
         self._orders[order_id] = order
         return order

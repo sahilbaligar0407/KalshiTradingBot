@@ -17,3 +17,5 @@ live:
   max_order_usd: "5"
   max_daily_loss_usd: "10"
   max_orders_per_day: 20
+  # In LIVE, strategies not on the allowlist keep trading on the paper broker (default true).
+  route_non_allowlisted_to_paper: true

@@ -56,6 +56,7 @@ from marketlab.execution.kalshi_live import KalshiLiveBroker, LiveTradingBlocked
 from marketlab.execution.latency import LatencyModel
 from marketlab.execution.paper_broker import KalshiFeeCalculator, PaperBroker
 from marketlab.execution.risk_gateway import RiskGateway
+from marketlab.execution.routing_broker import RoutingBroker
 from marketlab.logging import configure_logging, get_logger
 from marketlab.settings import Settings
 from marketlab.storage.parquet import AsyncParquetWriter, ParquetWriter
@@ -340,15 +341,26 @@ class Supervisor:
                 todo_path=Path(r"C:\Users\sahil\Documents\Code\agent-bus\board\TODO.md"),
             )
             self._live_snapshot_task = asyncio.ensure_future(broker.snapshot_loop())
-            return broker
+            if not self.settings.live.route_non_allowlisted_to_paper:
+                return broker
+            settings = self.settings
+            return RoutingBroker(
+                live=broker,
+                paper=self._build_paper_broker(),
+                allowlist=lambda: list(settings.live.strategy_allowlist),
+            )
+        return self._build_paper_broker()
 
+    def _build_paper_broker(self) -> Broker:
+        assert self.book_registry is not None and self.portfolio_registry is not None
         latency_model = LatencyModel(
             signal_to_order_ms=self.settings.execution.signal_to_order_ms,
             network_latency_ms=self.settings.execution.network_latency_ms,
             processing_latency_ms=self.settings.execution.processing_latency_ms,
         )
         fill_model = build_limit_fill_model(self.settings.execution.limit_fill_model)
-        broker_mode = self.settings.mode if self.settings.mode.allows_orders else Mode.PAPER
+        # In LIVE the paper side must simulate: never hand a real-money mode to PaperBroker.
+        broker_mode = self.settings.mode if self.settings.mode in (Mode.PAPER, Mode.BACKTEST) else Mode.PAPER
         store_bridge = _PaperBrokerStoreBridge(self.store) if self.store is not None else None
         return PaperBroker(
             mode=broker_mode,

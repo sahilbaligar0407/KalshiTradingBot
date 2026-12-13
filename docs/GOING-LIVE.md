@@ -73,3 +73,30 @@ Positions you already hold are not sold when it stops. Close them yourself on Ka
 ## Honest risk note
 
 Momentum on btc_1h is up 42 percent on paper, but that is only 35 resolved trades. It was the best of 659 strategies tested, and when you pick the best of that many, luck is a big part of the result. Paper fills are also kinder than real ones because real orders have slippage, queue position and fees. You can lose the whole $25. The caps limit how fast it can happen but they cannot make it safe. Only put in money you are fine losing.
+
+## Update 12/13 Kalshi order fix (do this once)
+
+What went wrong. Kalshi turned off the old order endpoint. Every live order got HTTP 410 Gone, so nothing was placed and no money moved. The bot now uses Kalshi's new order endpoints (/portfolio/events/orders). The bot also now keeps every other strategy on paper while only the allowlisted one trades live, and each refusal is logged at most once an hour.
+
+Run these in order.
+
+1. Stop the running live bot. Press Ctrl+C in its PowerShell window, or double click STOP_TRADING.bat.
+2. If the kill switch is on, run
+
+```
+uv run marketlab unkill
+```
+
+3. Check everything.
+
+```
+uv run marketlab live doctor
+```
+
+4. Start live again.
+
+```
+uv run marketlab live start --acknowledge-real-money-risk
+```
+
+The first real order is the proof. If the LIVE panel shows an order with a venue order id and no 410 in the alerts, the fix worked. The caps are unchanged ($25 total, $5 per order, $10 daily loss, 20 orders a day). To get the old behaviour back where non allowlisted strategies are refused at the broker, set route_non_allowlisted_to_paper to false under live in configs/live.yaml.

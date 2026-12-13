@@ -163,6 +163,10 @@ class LiveConfig(BaseModel):
     max_order_usd: Decimal = Decimal("5")
     max_daily_loss_usd: Decimal = Decimal("10")
     max_orders_per_day: int = 20
+    #: True (default): in LIVE mode only allowlisted strategies reach the real broker and
+    #: every other strategy keeps running on the paper broker. False: the old behaviour,
+    #: every strategy goes to the live broker and non-allowlisted ones are refused there.
+    route_non_allowlisted_to_paper: bool = True
 
 
 class SourcesConfig(BaseModel):

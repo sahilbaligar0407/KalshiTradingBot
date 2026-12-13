@@ -228,8 +228,14 @@ class LiveLimiter:
         exposure = ZERO
         positions: dict[tuple[str, str], int] = {}
         for p in (pos or {}).get("market_positions", []) or []:
-            exposure += abs(_usd(p.get("market_exposure", 0)))
-            n = int(p.get("position", 0) or 0)
+            if p.get("market_exposure") is None and p.get("market_exposure_dollars") is not None:
+                exposure += abs(Decimal(str(p["market_exposure_dollars"])).quantize(CENT))
+            else:
+                exposure += abs(_usd(p.get("market_exposure", 0)))
+            raw_n = p.get("position")
+            if raw_n is None:
+                raw_n = p.get("position_fp", 0)
+            n = int(Decimal(str(raw_n or 0)))
             if n:
                 positions[(str(p.get("ticker")), "yes" if n > 0 else "no")] = abs(n)
         ords = await self.rest.request("GET", "/portfolio/orders", params={"status": "resting"})
@@ -238,8 +244,12 @@ class LiveLimiter:
         for o in resting:
             if str(o.get("action", "buy")).lower() != "buy":
                 continue
-            price_c = o.get("yes_price") if str(o.get("side")).lower() == "yes" else o.get("no_price")
-            resting_exposure += _usd(price_c or 100) * int(o.get("remaining_count", o.get("count", 0)) or 0)
+            is_yes = str(o.get("side")).lower() == "yes"
+            price_c = o.get("yes_price") if is_yes else o.get("no_price")
+            dollars = o.get("yes_price_dollars") if is_yes else o.get("no_price_dollars")
+            unit = Decimal(str(dollars)).quantize(CENT) if price_c is None and dollars is not None else _usd(price_c or 100)
+            rem = o.get("remaining_count", o.get("remaining_count_fp", o.get("count", 0)))
+            resting_exposure += unit * int(Decimal(str(rem or 0)))
         pv = bal.get("portfolio_value")
         equity = balance + (_usd(pv) if pv is not None else exposure)
         return AccountState(balance, equity, exposure, resting_exposure, positions, resting)
@@ -349,7 +359,11 @@ class LiveLimiter:
                 if not oid:
                     continue
                 try:
-                    await self.rest.request("DELETE", f"/portfolio/orders/{oid}")
+                    tick = o.get("ticker") or o.get("market_ticker")
+                    await self.rest.request(
+                        "DELETE", f"/portfolio/events/orders/{oid}",
+                        params={"market_ticker": tick} if tick else None,
+                    )
                     cancelled += 1
                 except Exception as exc:  # noqa: BLE001
                     self.alert("critical", f"could not cancel resting order {oid}: {exc}")

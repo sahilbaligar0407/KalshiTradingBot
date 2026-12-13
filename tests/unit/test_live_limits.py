@@ -47,7 +47,7 @@ class FakeAccount:
     async def request(self, method, path, *, json=None, params=None):
         self.calls.append((method, path, json, params))
         if method == "POST":
-            return {"order": {"order_id": f"o{len(self.posts)}"}}
+            return {"order_id": f"o{len(self.posts)}", "fill_count": "0.00", "remaining_count": "2.00", "ts_ms": 1}
         if method == "DELETE":
             return {}
         if self.fail_reads:
@@ -220,7 +220,7 @@ async def test_daily_loss_trips_kill_switch_cancels_resting_and_stays_stopped(tm
     order = await broker.submit(_buy(2))
     assert order.status is OrderStatus.REJECTED
     assert (tmp_path / "KILL_SWITCH").exists()
-    assert [d[1] for d in acct.deletes] == ["/portfolio/orders/r1"]           # pending orders pulled
+    assert [d[1] for d in acct.deletes] == ["/portfolio/events/orders/r1"]           # pending orders pulled
     acct.balance_cents = 2500                                                 # recovery does not re-enable today
     again = await broker.submit(_buy(2))
     assert again.status is OrderStatus.REJECTED and "daily_loss_tripped" in again.reject_detail
@@ -324,7 +324,7 @@ def test_doctor_fails_when_allowlist_missing_or_balance_unreadable(tmp_path, mon
 def test_yaml_can_set_caps_but_never_arm_live(tmp_path, monkeypatch):
     from marketlab.settings import load_settings
 
-    monkeypatch.delenv("MARKETLAB_MODE", raising=False)
+    monkeypatch.setenv("MARKETLAB_MODE", "PAPER")  # hermetic: ignore the real .env
     (tmp_path / "default.yaml").write_text("mode: LIVE\n", encoding="utf-8")
     (tmp_path / "live.yaml").write_text(
         "mode: LIVE\nlive:\n  strategy_allowlist: [abc]\n  max_order_usd: '3'\n", encoding="utf-8")
