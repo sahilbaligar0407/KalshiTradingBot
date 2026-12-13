@@ -8,6 +8,8 @@ verified in the class at the bottom of this file instead.
 
 from __future__ import annotations
 
+import tempfile
+from pathlib import Path
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -38,7 +40,7 @@ from marketlab.execution.kalshi_live import KalshiLiveBroker, LiveTradingBlocked
 from marketlab.execution.latency import LatencyModel
 from marketlab.execution.paper_broker import KalshiFeeCalculator, PaperBroker
 from marketlab.execution.risk_gateway import RiskGateway
-from marketlab.settings import ExecutionConfig, RiskConfig, Secrets, Settings
+from marketlab.settings import ExecutionConfig, LiveConfig, RiskConfig, Secrets, Settings
 
 TS = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -505,11 +507,18 @@ class FakeKalshiRestAdapter:
         self.calls.append((method, path, json, params))
         if method == "POST":
             return {"order": {"order_id": "kalshi-order-1"}}
+        if path == "/portfolio/balance":
+            return {"balance": 2500, "portfolio_value": 0}
+        if path == "/portfolio/positions":
+            return {"market_positions": []}
+        if path == "/portfolio/orders":
+            return {"orders": []}
         return {}
 
 
 def _armed_settings() -> Settings:
     return Settings(
+        live=LiveConfig(strategy_allowlist=["strat-1"]),
         mode=Mode.LIVE,
         secrets=Secrets(
             live_trading_enabled="YES_I_ACCEPT_REAL_LOSS",
@@ -537,6 +546,8 @@ def _kalshi_kwargs(**overrides):
         book_provider=lambda cid: book,
         portfolio_provider=lambda eid: _portfolio(),
         acknowledge_real_money_risk=True,
+        ledger_path=Path(tempfile.mkdtemp()) / "live_ledger.db",
+        kill_switch_path=Path(tempfile.mkdtemp()) / "KILL_SWITCH",
     )
     kwargs.update(overrides)
     return kwargs
@@ -586,7 +597,7 @@ class TestKalshiLiveBrokerPreconditions:
         broker = KalshiLiveBroker(settings=_armed_settings(), **_kalshi_kwargs(rest_adapter=adapter))
         assert KalshiLiveBroker.preflight(_armed_settings(), True, adapter) == []
 
-        order = await broker.submit(_intent())
+        order = await broker.submit(_intent(order_type=OrderType.LIMIT, limit_price=Decimal("0.40"), quantity=5))
         assert order.status is OrderStatus.OPEN
         assert order.venue_order_id == "kalshi-order-1"
         assert adapter.calls  # the network call actually happened on the green path

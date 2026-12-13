@@ -1,0 +1,19 @@
+# Live trading config. Used by `marketlab live doctor` and `marketlab live start`.
+# mode LIVE below is inert on its own: real orders also need MARKETLAB_MODE=LIVE and
+# LIVE_TRADING_ENABLED=YES_I_ACCEPT_REAL_LOSS in .env, plus the CLI flag
+# --acknowledge-real-money-risk. (A YAML file can never arm LIVE by itself.)
+mode: LIVE
+
+execution:
+  limit_fill_model: QUEUE
+  max_book_age_seconds: 5.0
+
+# Hard limits, enforced in the live broker path against the real Kalshi account.
+# All caps include fees. An empty allowlist means LIVE refuses to start.
+live:
+  strategy_allowlist:
+    - momentum__btc_1h__795794468aa4
+  max_total_exposure_usd: "25"
+  max_order_usd: "5"
+  max_daily_loss_usd: "10"
+  max_orders_per_day: 20

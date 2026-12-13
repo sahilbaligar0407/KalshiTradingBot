@@ -439,6 +439,26 @@ class DashboardData:
             "SELECT timestamp, severity, component, message FROM alerts ORDER BY id DESC LIMIT 15",
         )
 
+    def _live(self) -> dict[str, Any]:
+        """The LIVE panel: read from the separate live ledger, never from paper tables."""
+        path = self.data_dir / "live_ledger.db"
+        if not path.exists():
+            return {"present": False}
+        try:
+            conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=5)
+            conn.row_factory = sqlite3.Row
+            try:
+                snap = conn.execute("SELECT json FROM live_snapshot WHERE id=1").fetchone()
+                orders = _rows(conn, "SELECT ts, strategy_id, ticker, side, action, quantity, price, status FROM live_orders ORDER BY id DESC LIMIT 10")
+                fills = _rows(conn, "SELECT ts, ticker, side, action, count, price_cents FROM live_fills ORDER BY ts DESC LIMIT 10")
+                alerts = _rows(conn, "SELECT ts, severity, message FROM live_alerts ORDER BY id DESC LIMIT 10")
+            finally:
+                conn.close()
+        except Exception as exc:  # noqa: BLE001
+            return {"present": False, "error": str(exc)}
+        return {"present": True, "snapshot": json.loads(snap["json"]) if snap else None,
+                "orders": orders, "fills": fills, "alerts": alerts}
+
     def _build(self) -> dict[str, Any]:
         status = self._status()
         conn = self._connect()
@@ -472,6 +492,7 @@ class DashboardData:
                 "divergences": self._divergences(conn),
                 "rejections": self._rejections(conn),
                 "alerts": self._alerts(conn),
+                "live": self._live(),
             }
         finally:
             conn.close()

@@ -9,3 +9,10 @@ execution:
 
 paper:
   bankroll_per_strategy: "100.00"
+
+live:
+  strategy_allowlist: []        # REQUIRED: e.g. [momentum__btc_1h__795794468aa4]
+  max_total_exposure_usd: "25"
+  max_order_usd: "5"
+  max_daily_loss_usd: "10"
+  max_orders_per_day: 20

@@ -149,6 +149,22 @@ class PaperConfig(BaseModel):
     max_concurrent_strategies: int = 400
 
 
+class LiveConfig(BaseModel):
+    """Hard limits for real-money trading. Every one is enforced in the live broker path.
+
+    An empty ``strategy_allowlist`` means LIVE refuses to start: there is deliberately no
+    "all strategies" default.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    strategy_allowlist: list[str] = Field(default_factory=list)
+    max_total_exposure_usd: Decimal = Decimal("25")
+    max_order_usd: Decimal = Decimal("5")
+    max_daily_loss_usd: Decimal = Decimal("10")
+    max_orders_per_day: int = 20
+
+
 class SourcesConfig(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -188,6 +204,7 @@ class Settings(BaseModel):
     execution: ExecutionConfig = Field(default_factory=ExecutionConfig)
     risk: RiskConfig = Field(default_factory=RiskConfig)
     paper: PaperConfig = Field(default_factory=PaperConfig)
+    live: LiveConfig = Field(default_factory=LiveConfig)
     sources: SourcesConfig = Field(default_factory=SourcesConfig)
     universes: dict[str, Any] = Field(default_factory=dict)
     strategies: dict[str, Any] = Field(default_factory=dict)
@@ -260,11 +277,25 @@ def load_settings(profile: str | None = None, config_dir: Path | None = None) ->
         merged = _deep_merge(merged, _load_yaml(cdir / "local.yaml"))
 
     secrets = Secrets()
-    mode_name = os.getenv("MARKETLAB_MODE", merged.get("mode", secrets.marketlab_mode))
+    # LIVE can only come from the environment (MARKETLAB_MODE in the process or .env),
+    # never from a YAML file: a config file alone must not be able to arm real trading.
+    env_mode = os.getenv("MARKETLAB_MODE") or (
+        secrets.marketlab_mode if secrets.marketlab_mode.strip().upper() != "PAPER" else None
+    )
+    mode_name = env_mode or merged.get("mode", "PAPER")
     try:
         mode = Mode(str(mode_name).upper())
     except ValueError:
         mode = Mode.PAPER
+    if mode is Mode.LIVE and str(env_mode or "").strip().upper() != "LIVE":
+        mode = Mode.PAPER
+
+    # The live limits always come from configs/live.yaml (whatever the profile), so
+    # `marketlab live doctor` and the paper daemon see the same caps.
+    live_block = _deep_merge(
+        dict(merged.get("live") or {}),
+        dict(_load_yaml(cdir / "live.yaml").get("live") or {}),
+    )
 
     risk_yaml = _load_yaml(cdir / "risk.yaml")
     risk_block = risk_yaml.get("live", merged.get("risk", {}))
@@ -275,6 +306,7 @@ def load_settings(profile: str | None = None, config_dir: Path | None = None) ->
         execution=ExecutionConfig(**merged.get("execution", {})),
         risk=RiskConfig(**risk_block),
         paper=PaperConfig(**merged.get("paper", {})),
+        live=LiveConfig(**live_block),
         sources=SourcesConfig(**merged.get("sources", {})),
         universes=_load_yaml(cdir / "universes.yaml"),
         strategies=_load_yaml(cdir / "strategies.yaml"),

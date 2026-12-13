@@ -34,6 +34,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from decimal import Decimal
+from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 from marketlab.clock import Clock
@@ -48,7 +49,9 @@ from marketlab.core.orders import (
     TimeInForce,
 )
 from marketlab.core.portfolio import Portfolio
-from marketlab.execution.risk_gateway import RiskGateway
+from marketlab.execution.live_limits import LiveLedger, LiveLimiter
+from marketlab.execution.paper_broker import KalshiFeeCalculator
+from marketlab.execution.risk_gateway import KILL_SWITCH_PATH, RiskGateway
 from marketlab.settings import LIVE_ARM_TOKEN, Settings
 
 
@@ -94,6 +97,14 @@ def _unmet_static_preconditions(
         unmet.append("Kalshi credentials are not configured (api key id / private key path)")
     if rest_adapter is None:
         unmet.append("no rest_adapter was provided")
+    live = settings.live
+    if not live.strategy_allowlist:
+        unmet.append("live.strategy_allowlist is empty (configs/live.yaml); LIVE needs at least one strategy id")
+    for name in ("max_total_exposure_usd", "max_order_usd", "max_daily_loss_usd"):
+        if getattr(live, name) <= 0:
+            unmet.append(f"live.{name} must be above 0")
+    if live.max_orders_per_day <= 0:
+        unmet.append("live.max_orders_per_day must be above 0")
     return unmet
 
 
@@ -118,6 +129,9 @@ class KalshiLiveBroker(Broker):
         acknowledge_real_money_risk: bool = False,
         max_book_age_seconds: float | None = None,
         store: object | None = None,
+        ledger_path: Path | None = None,
+        kill_switch_path: Path | None = None,
+        todo_path: Path | None = None,
     ) -> None:
         unmet = _unmet_static_preconditions(settings, acknowledge_real_money_risk, rest_adapter)
         if unmet:
@@ -138,6 +152,11 @@ class KalshiLiveBroker(Broker):
             else settings.execution.max_book_age_seconds
         )
         self.store = store
+        self.ledger = LiveLedger(ledger_path or (settings.data_dir / "live_ledger.db"))
+        self.limiter = LiveLimiter(
+            settings.live, self.ledger, rest_adapter, KalshiFeeCalculator(), clock,
+            kill_switch_path or KILL_SWITCH_PATH, todo_path,
+        )
 
         self._orders: dict[str, Order] = {}
         self.rejected_orders = 0
@@ -195,6 +214,12 @@ class KalshiLiveBroker(Broker):
     async def submit(self, intent: OrderIntent) -> Order:
         self._check_static_or_raise("submit")
 
+        # Allowlist first: a strategy that is not on the list never gets near the venue.
+        if not self.limiter.allowed(intent.strategy_id):
+            self.limiter.alert("warning", f"LIVE order refused: strategy {intent.strategy_id} is not on the allowlist")
+            return self._reject(intent, RejectReason.MODE_FORBIDDEN,
+                                f"strategy {intent.strategy_id} is not in live.strategy_allowlist")
+
         # Per-order dynamic preconditions reject gracefully rather than raise.
         book = self.book_provider(intent.canonical_id)
         now = self.clock.now()
@@ -212,7 +237,31 @@ class KalshiLiveBroker(Broker):
 
         # Every precondition holds. This is the only place in the entire codebase allowed
         # to place a real order.
-        return await self._place_order(intent, market)
+        decision, ledger_row = await self.limiter.check_and_reserve(intent, market)
+        if not decision.ok:
+            return self._reject(intent, RejectReason.RISK_GATE, f"live cap [{decision.reason}] {decision.detail}")
+        try:
+            order = await self._place_order(intent, market)
+        except Exception:
+            if ledger_row is not None:
+                self.ledger.update_order(ledger_row, "failed")
+            raise
+        if ledger_row is not None:
+            self.ledger.update_order(ledger_row, "open", order.venue_order_id)
+        return order
+
+    async def snapshot_loop(self, every_seconds: float = 60.0) -> None:
+        """Keep the dashboard LIVE panel fresh and trip the loss cap even when no orders flow."""
+        import asyncio
+
+        while True:
+            try:
+                await self.limiter.snapshot()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self.limiter.alert("warning", f"live snapshot failed: {exc}")
+            await asyncio.sleep(every_seconds)
 
     async def _place_order(self, intent: OrderIntent, market: NormalizedMarket) -> Order:
         payload: dict = {

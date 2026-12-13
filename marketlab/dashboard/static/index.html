@@ -69,6 +69,11 @@
   <button class="theme" id="theme" type="button">Theme</button>
 </header>
 <main>
+  <section id="live-panel" style="border:2px solid var(--neg)">
+    <h2 style="color:var(--neg)">LIVE (REAL MONEY) &mdash; separate from the paper numbers below</h2>
+    <div id="live-body"></div>
+  </section>
+
   <section style="background:transparent;border:0;padding:0"><div class="kpis" id="kpis"></div></section>
 
   <section>
@@ -164,6 +169,40 @@
     if (!rows || !rows.length) { el.innerHTML = `<tr><td class="empty">${esc(emptyMsg || "Nothing yet.")}</td></tr>`; return; }
     el.innerHTML = "<thead><tr>" + cols.map((c) => `<th class="${c.num ? "num" : ""}">${esc(c.h)}</th>`).join("") + "</tr></thead><tbody>" +
       rows.map((r) => "<tr>" + cols.map((c) => `<td class="${c.num ? "num" : ""}${c.cls ? " " + c.cls : ""}">${c.f(r)}</td>`).join("") + "</tr>").join("") + "</tbody>";
+  }
+
+  function renderLive(l) {
+    const el = document.getElementById("live-body");
+    const sn = l.snapshot;
+    if (!l.present || !sn) {
+      el.innerHTML = '<p class="sub">Live trading is OFF. Everything on this page is paper money. No live account data yet.</p>';
+      return;
+    }
+    const c = sn.caps || {};
+    const n = (v) => Number(v);
+    const bar = (label, used, cap, f = money) => {
+      const p = cap > 0 ? Math.min(100, used / cap * 100) : 0;
+      const col = p >= 90 ? "var(--neg)" : p >= 60 ? "var(--warn)" : "var(--pos)";
+      return `<div style="margin:6px 0"><div>${esc(label)}: ${f(used)} of ${f(cap)} (${p.toFixed(0)}%)</div>` +
+        `<div style="background:var(--chip);height:8px;border-radius:4px"><div style="width:${p}%;height:8px;border-radius:4px;background:${col}"></div></div></div>`;
+    };
+    const tripped = sn.tripped ? `<p class="error"><b>STOPPED FOR TODAY:</b> ${esc(sn.tripped)}</p>` : "";
+    el.innerHTML = tripped +
+      `<div class="kpis">` + [
+        ["Live balance", money(n(sn.balance))], ["Live equity", money(n(sn.equity))],
+        ["Exposure", money(n(sn.exposure))], ["Today's live P&L", signed(n(sn.today_pnl))],
+        ["Orders today", `${sn.orders_today} / ${c.max_orders_per_day}`],
+      ].map(([a, b]) => `<div class="kpi"><div class="label">${a}</div><div class="value">${b}</div></div>`).join("") + `</div>` +
+      bar("Total exposure", n(sn.exposure), n(c.max_total_exposure_usd)) +
+      bar("Today's loss", n(sn.daily_loss), n(c.max_daily_loss_usd)) +
+      bar("Orders today", n(sn.orders_today), n(c.max_orders_per_day), (v) => String(v)) +
+      `<p class="sub">Per-order cap ${money(n(c.max_order_usd))} &middot; only these strategies may trade: ${esc((sn.allowlist || []).join(", "))} &middot; updated ${ago(sn.updated)}</p>` +
+      `<table id="live-orders"></table>`;
+    table("live-orders", [
+      { h: "When", f: (r) => ago(r.ts) }, { h: "Strategy", f: (r) => esc(r.strategy_id) },
+      { h: "Market", f: (r) => esc(r.ticker) }, { h: "Order", f: (r) => esc(`${r.action} ${r.quantity} ${r.side} @ ${r.price}`) },
+      { h: "Status", f: (r) => esc(r.status) },
+    ], l.orders, "No live orders yet.");
   }
 
   function render(d) {
@@ -307,6 +346,7 @@
       { h: "Count", num: 1, f: (r) => r.n.toLocaleString() },
     ], d.rejections, "No rejections.");
 
+    renderLive(d.live || {});
     table("alerts", [
       { h: "When", f: (r) => ago(r.timestamp) },
       { h: "Severity", f: (r) => `<span class="tag ${r.severity === "critical" || r.severity === "error" ? "bad" : "warn"}">${esc(r.severity)}</span>` },

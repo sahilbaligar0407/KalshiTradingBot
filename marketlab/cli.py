@@ -1103,10 +1103,24 @@ def replay(
 # ---------------------------------------------------------------------------
 
 
+async def _fetch_live_balance(settings: Any) -> Decimal:
+    """Read-only GET /portfolio/balance, in dollars. Never touches an order endpoint."""
+    from marketlab.adapters.kalshi.rest import KalshiRestAdapter
+
+    adapter = KalshiRestAdapter(settings, clock=LiveClock())
+    try:
+        resp = await adapter.get_balance()
+        return (Decimal(str(resp["balance"])) / 100).quantize(Decimal("0.01"))
+    finally:
+        await adapter.close()
+
+
 @live_app.command("doctor")
 def live_doctor() -> None:
-    settings = load_settings()
-    unmet = KalshiLiveBroker.preflight(settings, acknowledge_real_money_risk=False, rest_adapter=object())
+    settings = load_settings(profile="live")
+    # The acknowledge flag is per-invocation (`live start`), so doctor checks everything else.
+    unmet = KalshiLiveBroker.preflight(settings, acknowledge_real_money_risk=True, rest_adapter=object())
+    live = settings.live
 
     static_gates = [
         ("MARKETLAB_MODE=LIVE", settings.mode is Mode.LIVE),
@@ -1122,8 +1136,44 @@ def live_doctor() -> None:
         table.add_row(label, "PASS" if ok else "FAIL")
         all_pass = all_pass and ok
     table.add_row("acknowledge_real_money_risk (pass --acknowledge-real-money-risk to `live start`)", "N/A (per-invocation)")
+
+    # Allowlist and caps, checked against the real account balance.
+    allow_ok = bool(live.strategy_allowlist)
+    table.add_row("live.strategy_allowlist: " + (", ".join(live.strategy_allowlist) or "(empty)"),
+                  "PASS" if allow_ok else "FAIL")
+    all_pass = all_pass and allow_ok
+    balance: Decimal | None = None
+    try:
+        balance = _run(_fetch_live_balance(settings))
+        table.add_row("Kalshi account balance (read from the real account)", f"${balance}")
+    except Exception as exc:  # noqa: BLE001
+        table.add_row(f"Kalshi account balance could not be read ({type(exc).__name__})", "FAIL")
+        all_pass = False
+    caps = [
+        ("live.max_total_exposure_usd", live.max_total_exposure_usd),
+        ("live.max_order_usd", live.max_order_usd),
+        ("live.max_daily_loss_usd", live.max_daily_loss_usd),
+    ]
+    for name, value in caps:
+        ok = value > 0 and balance is not None and value <= balance
+        if value <= 0:
+            note = "FAIL (must be above 0)"
+        elif balance is None:
+            note = "FAIL (balance unknown)"
+        elif value > balance:
+            note = f"FAIL (larger than the ${balance} balance)"
+        else:
+            note = "PASS"
+        table.add_row(f"{name} = ${value}", note)
+        all_pass = all_pass and ok
+    ord_ok = live.max_orders_per_day > 0
+    table.add_row(f"live.max_orders_per_day = {live.max_orders_per_day}", "PASS" if ord_ok else "FAIL")
+    all_pass = all_pass and ord_ok
+
+    shown = {g[0] for g in static_gates}
     for u in unmet:
-        if u not in {g[0] for g in static_gates}:
+        # mode / token / credentials / allowlist already have their own rows above
+        if u not in shown and not u.startswith(("settings.mode", "settings.secrets", "Kalshi credentials", "live.strategy_allowlist")):
             table.add_row(f"unmet: {u}", "FAIL")
             all_pass = False
     console.print(table)
@@ -1132,7 +1182,7 @@ def live_doctor() -> None:
         raise typer.Exit(code=1)
     console.print(
         "[yellow]Static gates pass. `live start --acknowledge-real-money-risk` still re-checks every "
-        "gate, plus per-order risk/health checks, before any real order can be placed.[/yellow]"
+        "gate, plus per-order risk/health checks and the caps above, before any real order can be placed.[/yellow]"
     )
 
 
@@ -1140,7 +1190,7 @@ def live_doctor() -> None:
 def live_start(
     acknowledge_real_money_risk: bool = typer.Option(False, "--acknowledge-real-money-risk"),
 ) -> None:
-    settings = load_settings()
+    settings = load_settings(profile="live")
     unmet = KalshiLiveBroker.preflight(settings, acknowledge_real_money_risk=acknowledge_real_money_risk, rest_adapter=object())
     if unmet:
         console.print("[bold red]Live trading refused. Unmet gates:[/bold red]")

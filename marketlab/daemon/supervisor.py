@@ -232,6 +232,7 @@ class Supervisor:
         self.events_processed = 0
         self._stop_event = asyncio.Event()
         self._heartbeat_task: asyncio.Task[None] | None = None
+        self._live_snapshot_task: asyncio.Task[None] | None = None
         self._last_heartbeat: datetime | None = None
         self._last_report_date: date | None = None
 
@@ -326,7 +327,7 @@ class Supervisor:
                 log.error("live_trading_blocked", unmet=unmet)
                 raise LiveTradingBlocked("refusing to start LIVE: " + "; ".join(unmet))
             log.warning("live_broker_armed", detail="KalshiLiveBroker constructed -- real orders can be submitted")
-            return KalshiLiveBroker(
+            broker = KalshiLiveBroker(
                 settings=self.settings,
                 clock=self.clock,
                 rest_adapter=rest_adapter,
@@ -336,7 +337,10 @@ class Supervisor:
                 portfolio_provider=self.portfolio_registry.get_or_create,
                 acknowledge_real_money_risk=acknowledge_real_money_risk,
                 store=self.store,
+                todo_path=Path(r"C:\Users\sahil\Documents\Code\agent-bus\board\TODO.md"),
             )
+            self._live_snapshot_task = asyncio.ensure_future(broker.snapshot_loop())
+            return broker
 
         latency_model = LatencyModel(
             signal_to_order_ms=self.settings.execution.signal_to_order_ms,
@@ -759,6 +763,10 @@ class Supervisor:
             for portfolio in self.portfolio_registry.all().values():
                 with contextlib.suppress(Exception):
                     self.store.save_portfolio(portfolio, as_of=now)
+        if self._live_snapshot_task is not None:
+            self._live_snapshot_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._live_snapshot_task
         if self._heartbeat_task is not None:
             self._heartbeat_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
